@@ -30,7 +30,21 @@ CREATE TABLE IF NOT EXISTS oplog (
     reading_id   INTEGER NOT NULL,
     point        TEXT,
     value        REAL,
-    committed_at TEXT NOT NULL
+    committed_at TEXT NOT NULL,
+    txn_id       INTEGER
+);
+
+-- Transaction boundaries for ops ingested with as_transaction=True.  Rows
+-- whose oplog.txn_id is NULL are standalone ops (legacy log entries and
+-- non-transaction ingests) and replay one by one.  A boundary row makes the
+-- whole unit atomic across replay calls and process restarts: replay never
+-- records a watermark between first_seq and last_seq.
+CREATE TABLE IF NOT EXISTS op_transactions (
+    txn_id      INTEGER PRIMARY KEY,
+    first_seq   INTEGER NOT NULL,
+    last_seq    INTEGER NOT NULL,
+    op_count    INTEGER NOT NULL,
+    ingested_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS readings (
@@ -120,7 +134,18 @@ class Store:
             self.conn.execute("PRAGMA synchronous = NORMAL")
         with self._lock:
             self.conn.executescript(SCHEMA)
+            self._migrate()
             self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('applied_seq', '0')")
+            self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('next_txn_id', '0')")
+
+    # ---------------------------------------------------------------- migrate
+
+    def _migrate(self) -> None:
+        """Bring databases created before transactional ingest up to date."""
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(oplog)")}
+        if "txn_id" not in cols:
+            # Existing rows keep NULL txn_id: legacy ops stay standalone.
+            self.conn.execute("ALTER TABLE oplog ADD COLUMN txn_id INTEGER")
 
     # ------------------------------------------------------------------ utils
 
@@ -164,11 +189,18 @@ class Store:
 
     # ----------------------------------------------------------------- ingest
 
-    def ingest(self, ops: Iterable[dict[str, Any]]) -> list[int]:
+    def ingest(
+        self, ops: Iterable[dict[str, Any]], as_transaction: bool = False
+    ) -> dict[str, Any]:
         """Append primary commits to the replica's replay log, in commit order.
 
         Ingest does not change the visible state; the replica only moves
-        forward when replay applies these rows.
+        forward when replay applies these rows.  Every op keeps its own seq.
+        When ``as_transaction`` is true the whole batch is registered as one
+        transaction: a boundary row records its first/last seq, and replay
+        must later apply the whole unit atomically (or skip it entirely when
+        the remaining limit cannot cover it).  With the flag off every op is a
+        standalone row, exactly like the legacy log.
         """
         ops = list(ops)
         if not ops:
@@ -176,6 +208,9 @@ class Store:
         now = _now()
         seqs: list[int] = []
         with self._tx() as cur:
+            txn_id: int | None = None
+            if as_transaction:
+                txn_id = int(self._meta(cur, "next_txn_id", 0)) + 1
             for index, op in enumerate(ops):
                 kind = op.get("op")
                 reading_id = op.get("id")
@@ -194,12 +229,29 @@ class Store:
                     point = None
                     value = None
                 cur.execute(
-                    "INSERT INTO oplog(op, reading_id, point, value, committed_at) "
-                    "VALUES(?, ?, ?, ?, ?)",
-                    (kind, reading_id, point, value, now),
+                    "INSERT INTO oplog(op, reading_id, point, value, committed_at, txn_id) "
+                    "VALUES(?, ?, ?, ?, ?, ?)",
+                    (kind, reading_id, point, value, now, txn_id),
                 )
                 seqs.append(int(cur.lastrowid))
-        return seqs
+            if as_transaction:
+                cur.execute(
+                    "INSERT INTO op_transactions"
+                    "(txn_id, first_seq, last_seq, op_count, ingested_at) "
+                    "VALUES(?, ?, ?, ?, ?)",
+                    (txn_id, seqs[0], seqs[-1], len(seqs), now),
+                )
+                self._set_meta(cur, "next_txn_id", txn_id)
+        return {
+            "accepted": len(seqs),
+            "seqs": seqs,
+            "as_transaction": as_transaction,
+            "txn_id": txn_id,
+        }
+
+    def _meta(self, cur: sqlite3.Cursor, key: str, default: int = 0) -> int:
+        row = cur.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return int(row["value"]) if row else default
 
     # ----------------------------------------------------------------- replay
 
@@ -216,41 +268,141 @@ class Store:
     def replay(self, limit: int | None = None, fail_at_seq: int | None = None) -> dict[str, Any]:
         """Apply committed ops in seq (commit) order inside one transaction.
 
+        Pending rows are split into replay units: a standalone op (legacy row
+        or non-transaction ingest) is a one-op unit, every transactional batch
+        is one unit spanning its persisted boundary.  ``limit`` still counts
+        individual ops.  A multi-op unit that would exceed the remaining
+        budget stops the whole round *before* that unit: nothing past it is
+        touched and the response reports how many ops the blocked unit needs,
+        so a transaction is never applied halfway.
+
         A simulated failure at ``fail_at_seq`` (or any invalid op) rolls the
-        whole attempt back: visible readings, export snapshots, pins and the
-        applied watermark stay exactly as they were before the call.
+        whole attempt back: visible readings, export snapshots, pins, retained
+        rows and the applied watermark stay exactly as they were before the
+        call.  Transaction boundaries are part of the persisted log, so after a
+        restart replay continues from the saved watermark with the same rules.
         """
         with self._tx() as cur:
             applied = self._applied_seq(cur)
-            rows = cur.execute(
-                "SELECT * FROM oplog WHERE seq > ? ORDER BY seq ASC", (applied,)
-            ).fetchall()
-            if limit is not None:
-                rows = rows[:limit]
-            if not rows:
+            units = self._replay_units(cur, applied)
+            if not units:
                 return {
                     "applied": 0,
                     "applied_seq": applied,
                     "revoked_exports": [],
+                    "blocked": None,
+                }
+
+            chosen: list[sqlite3.Row] = []
+            used = 0
+            blocked: dict[str, Any] | None = None
+            for txn_id, rows in units:
+                size = len(rows)
+                if limit is not None and used + size > limit:
+                    blocked = {
+                        "type": "transaction" if txn_id is not None else "op",
+                        "txn_id": txn_id,
+                        "first_seq": int(rows[0]["seq"]),
+                        "last_seq": int(rows[-1]["seq"]),
+                        "required_ops": size,
+                        "remaining_limit": limit - used,
+                    }
+                    break
+                chosen.extend(rows)
+                used += size
+
+            if not chosen:
+                # The very first unit already exceeds the budget.
+                return {
+                    "applied": 0,
+                    "applied_seq": applied,
+                    "revoked_exports": [],
+                    "blocked": blocked,
                 }
 
             revoked: list[dict[str, Any]] = []
-            for row in rows:
+            for row in chosen:
                 if fail_at_seq is not None and row["seq"] >= fail_at_seq:
                     raise ReplayFailure(int(row["seq"]), "simulated failure (fail_at_seq)")
                 self._apply_op(cur, row)
                 revoked.extend(self._enforce_retention(cur))
 
-            new_applied = int(rows[-1]["seq"])
+            new_applied = int(chosen[-1]["seq"])
             self._set_meta(cur, "applied_seq", new_applied)
             self._gc_deleted(cur)
 
             deduped: dict[str, dict[str, Any]] = {item["export_id"]: item for item in revoked}
             return {
-                "applied": len(rows),
+                "applied": len(chosen),
                 "applied_seq": new_applied,
                 "revoked_exports": list(deduped.values()),
+                "blocked": blocked,
             }
+
+    def _replay_units(
+        self, cur: sqlite3.Cursor, applied: int
+    ) -> list[tuple[int | None, list[sqlite3.Row]]]:
+        """Group pending oplog rows into atomic replay units.
+
+        Rows with NULL txn_id are standalone units of one row; rows sharing a
+        txn_id form one unit in seq order.  Transactions are ingested in one
+        write, so their seqs never interleave with other rows.
+        """
+        rows = cur.execute(
+            "SELECT * FROM oplog WHERE seq > ? ORDER BY seq ASC", (applied,)
+        ).fetchall()
+        boundaries = {
+            int(t["txn_id"]): t
+            for t in cur.execute(
+                "SELECT * FROM op_transactions WHERE last_seq > ? ORDER BY txn_id ASC",
+                (applied,),
+            ).fetchall()
+        }
+        units: list[tuple[int | None, list[sqlite3.Row]]] = []
+        open_txn: int | None = None
+        bucket: list[sqlite3.Row] = []
+        for row in rows:
+            raw_txn = row["txn_id"]
+            if raw_txn is None:
+                units.append((None, [row]))
+                continue
+            txn_id = int(raw_txn)
+            if open_txn is None:
+                open_txn = txn_id
+                bucket = [row]
+            elif txn_id == open_txn:
+                bucket.append(row)
+            else:
+                self._close_unit(open_txn, bucket, boundaries, units)
+                open_txn = txn_id
+                bucket = [row]
+        if open_txn is not None:
+            self._close_unit(open_txn, bucket, boundaries, units)
+        return units
+
+    @staticmethod
+    def _close_unit(
+        txn_id: int,
+        bucket: list[sqlite3.Row],
+        boundaries: dict[int, sqlite3.Row],
+        units: list[tuple[int | None, list[sqlite3.Row]]],
+    ) -> None:
+        boundary = boundaries.get(txn_id)
+        if boundary is None:
+            # txn_id on the oplog without its boundary row means a corrupt log;
+            # both are written in the same ingest transaction, so this never
+            # happens on an intact database.
+            raise ReplayFailure(
+                int(bucket[0]["seq"]),
+                f"transaction {txn_id} has no persisted boundary row",
+            )
+        if int(boundary["op_count"]) != len(bucket):
+            raise ReplayFailure(
+                int(bucket[0]["seq"]),
+                f"transaction {txn_id} is incomplete on the log "
+                f"(have {len(bucket)} of {int(boundary['op_count'])} ops)",
+            )
+        units.append((txn_id, bucket))
 
     def _apply_op(self, cur: sqlite3.Cursor, row: sqlite3.Row) -> None:
         reading_id = int(row["reading_id"])
@@ -496,6 +648,19 @@ class Store:
             pending = int(
                 self.conn.execute("SELECT COUNT(*) AS n FROM oplog WHERE seq > ?", (applied,)).fetchone()["n"]
             )
+            pending_txns = [
+                {
+                    "txn_id": int(t["txn_id"]),
+                    "first_seq": int(t["first_seq"]),
+                    "last_seq": int(t["last_seq"]),
+                    "op_count": int(t["op_count"]),
+                }
+                for t in self.conn.execute(
+                    "SELECT txn_id, first_seq, last_seq, op_count FROM op_transactions "
+                    "WHERE last_seq > ? ORDER BY txn_id",
+                    (applied,),
+                ).fetchall()
+            ]
             deleted = self.conn.execute(
                 "SELECT id, point, value FROM readings WHERE status = 'deleted' ORDER BY id"
             ).fetchall()
@@ -523,6 +688,8 @@ class Store:
         return {
             "applied_seq": applied,
             "pending_ops": pending,
+            "pending_transactions": pending_txns,
+            "pending_transaction_count": len(pending_txns),
             "retention_limit": self.retention_limit,
             "retained_deleted_readings": retained,
             "retained_deleted_count": len(retained),

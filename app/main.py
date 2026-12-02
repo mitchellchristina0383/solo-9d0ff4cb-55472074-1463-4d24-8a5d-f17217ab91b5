@@ -23,7 +23,13 @@ DESCRIPTION = """
 
 * **回放**：`POST /ingest` 只把提交追加到回放日志；`POST /replay` 才按 seq（提交顺序）应用，
   失败会整批回滚，读数与导出保持不变。
-* **普通查询**：`GET /points/{point}/readings` 只返回回放后的现状（已删读数不出现）。
+* **事务**：`POST /ingest` 带 `"as_transaction": true` 时，本次整批操作记为一笔事务
+  （每条操作照常各自编号，边界持久化在日志里）。回放时该笔要么整笔生效、要么一笔不动：
+  `limit` 按操作条数计数，若下一笔事务超过剩余额度，本轮停在它前面并在 `blocked` 里
+  返回这笔所需条数；重启后按已保存的水位和事务边界接着回放。旧日志与未勾选项的操作
+  仍是逐条独立回放。
+* **普通查询**：`GET /points/{point}/readings` 只返回回放后的现状（已删读数不出现），
+  因此换探头事务只会整体可见——要么看到旧探头读数，要么看到切换后的新读数。
 * **导出**：`POST /exports` 在开启时固定当时可见的读数编号（不复制读数），
   之后用 `GET /exports/{id}/readings?after=<last id>` 按编号翻页，读原快照。
 * **留存上限**：仍被导出使用的已删读数最多保留 `RETENTION_LIMIT` 条（共用只算一条）。
@@ -41,15 +47,23 @@ class Op(BaseModel):
 
 class IngestRequest(BaseModel):
     ops: list[Op] = Field(min_length=1)
+    as_transaction: bool = Field(
+        default=False,
+        description=(
+            "register this whole batch as one transaction: every op still gets its own seq, "
+            "but replay applies the batch atomically (or skips it when the limit cannot cover it)"
+        ),
+    )
 
     model_config = {
         "json_schema_extra": {
             "examples": [
                 {
+                    "as_transaction": True,
                     "ops": [
-                        {"op": "insert", "id": 101, "point": "cold-1", "value": -18.5},
-                        {"op": "insert", "id": 102, "point": "cold-1", "value": -19.0},
-                    ]
+                        {"op": "delete", "id": 101},
+                        {"op": "insert", "id": 201, "point": "cold-1", "value": -19.8},
+                    ],
                 }
             ]
         }
@@ -57,7 +71,15 @@ class IngestRequest(BaseModel):
 
 
 class ReplayRequest(BaseModel):
-    limit: int | None = Field(default=None, ge=1, description="apply at most this many pending ops")
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "apply at most this many pending ops, counted per op; a transaction that would "
+            "exceed the remaining budget is not split — the round stops before it and its "
+            "required op count is returned in `blocked`"
+        ),
+    )
     fail_at_seq: int | None = Field(
         default=None,
         ge=1,
@@ -111,10 +133,12 @@ def create_app(db_path: str | None = None, retention_limit: int | None = None) -
     @app.post("/ingest", summary="Append primary commits to the replay log")
     def ingest(request: Request, body: IngestRequest) -> dict:
         try:
-            seqs = _store(request).ingest([op.model_dump() for op in body.ops])
+            return _store(request).ingest(
+                [op.model_dump() for op in body.ops],
+                as_transaction=body.as_transaction,
+            )
         except IngestValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"accepted": len(seqs), "seqs": seqs}
 
     @app.post("/replay", summary="Replay pending ops in commit order")
     def replay(request: Request, body: ReplayRequest | None = None) -> dict:

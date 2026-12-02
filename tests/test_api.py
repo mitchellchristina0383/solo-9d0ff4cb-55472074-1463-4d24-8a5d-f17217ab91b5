@@ -12,8 +12,8 @@ def client(tmp_path):
         yield c
 
 
-def ingest(c, *ops):
-    r = c.post("/ingest", json={"ops": list(ops)})
+def ingest(c, *ops, as_transaction=False):
+    r = c.post("/ingest", json={"ops": list(ops), "as_transaction": as_transaction})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -38,7 +38,12 @@ def test_replay_in_commit_order_and_point_view(client):
 
     r = client.post("/replay", json={})
     assert r.status_code == 200
-    assert r.json() == {"applied": 3, "applied_seq": 3, "revoked_exports": []}
+    assert r.json() == {
+        "applied": 3,
+        "applied_seq": 3,
+        "revoked_exports": [],
+        "blocked": None,
+    }
 
     view = client.get("/points/P1/readings").json()
     assert [i["id"] for i in view["items"]] == [1, 2, 3]
@@ -198,6 +203,176 @@ def test_replay_limit_partial_batches(client):
     assert client.get("/state").json()["pending_ops"] == 3
     second = client.post("/replay", json={}).json()
     assert second["applied"] == 3 and second["applied_seq"] == 5
+
+
+def test_transactional_ingest_registers_a_persisted_boundary(client):
+    # probe swap: take the old probe's reading down and register the new one
+    ingest(client, insert(7, "P1", 7.0))
+    client.post("/replay", json={})
+    batch = ingest(client, delete(7), insert(8, "P1", 8.0), as_transaction=True)
+    assert batch["accepted"] == 2 and batch["as_transaction"] is True
+    assert batch["txn_id"] == 1 and batch["seqs"] == [2, 3]
+
+    # non-transaction ingest still stands alone and gets no txn id
+    plain = ingest(client, insert(9, "P1", 9.0))
+    assert plain["as_transaction"] is False and plain["txn_id"] is None
+
+    state = client.get("/state").json()
+    assert state["pending_transaction_count"] == 1
+    assert state["pending_transactions"] == [
+        {"txn_id": 1, "first_seq": 2, "last_seq": 3, "op_count": 2}
+    ]
+
+
+def test_replay_limit_never_splits_a_transaction(client):
+    ingest(client, insert(1, "P1", 1.0), insert(2, "P1", 2.0))
+    client.post("/replay", json={})
+    # one standalone op, then a two-op probe-swap transaction
+    ingest(client, insert(3, "P1", 3.0))
+    ingest(client, delete(1), insert(4, "P1", 4.0), as_transaction=True)
+
+    # budget 1 covers the standalone op only; the 2-op transaction is reported, not split
+    r = client.post("/replay", json={"limit": 1}).json()
+    assert r["applied"] == 1 and r["applied_seq"] == 3
+    assert r["blocked"] == {
+        "type": "transaction",
+        "txn_id": 1,
+        "first_seq": 4,
+        "last_seq": 5,
+        "required_ops": 2,
+        "remaining_limit": 0,
+    }
+    # nothing from the transaction is visible: old probe reading still there, new one absent
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 2, 3]
+
+    # a budget that covers only part of the transaction still stops before it
+    r = client.post("/replay", json={"limit": 1}).json()
+    assert r["applied"] == 0 and r["blocked"]["required_ops"] == 2
+    assert r["blocked"]["remaining_limit"] == 1
+    assert client.get("/state").json()["applied_seq"] == 3
+
+    # enough budget applies the whole swap atomically
+    r = client.post("/replay", json={"limit": 2}).json()
+    assert r["applied"] == 2 and r["applied_seq"] == 5 and r["blocked"] is None
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [2, 3, 4]
+
+
+def test_transaction_blocking_the_whole_round_returns_zero_applied(client):
+    ingest(client, insert(1, "P1", 1.0))
+    client.post("/replay", json={})
+    ingest(client, delete(1), insert(2, "P1", 2.0), as_transaction=True)
+    r = client.post("/replay", json={"limit": 1}).json()
+    assert r["applied"] == 0 and r["applied_seq"] == 1
+    assert r["blocked"] == {
+        "type": "transaction",
+        "txn_id": 1,
+        "first_seq": 2,
+        "last_seq": 3,
+        "required_ops": 2,
+        "remaining_limit": 1,
+    }
+    # no limit: the full transaction applies
+    r = client.post("/replay", json={}).json()
+    assert r["applied"] == 2 and r["blocked"] is None
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [2]
+
+
+def test_failed_replay_rolls_a_transaction_back_completely(client):
+    ingest(client, *[insert(i, "P1", float(i)) for i in range(1, 4)])
+    client.post("/replay", json={})
+    export = client.post("/exports", json={"point": "P1"}).json()
+    before_state = client.get("/state").json()
+    before_page = client.get(f"/exports/{export['export_id']}/readings").json()
+
+    # the swap's second op trips fail_at_seq: neither the delete nor the insert may survive
+    ingest(client, delete(2), insert(4, "P1", 4.0), as_transaction=True)
+    fail_seq = before_state["applied_seq"] + 2
+    r = client.post("/replay", json={"fail_at_seq": fail_seq})
+    assert r.status_code == 409
+    assert r.json()["detail"]["seq"] == fail_seq and r.json()["detail"]["rolled_back"] is True
+
+    after_state = client.get("/state").json()
+    assert after_state["applied_seq"] == before_state["applied_seq"]
+    assert after_state["retained_deleted_readings"] == before_state["retained_deleted_readings"]
+    assert after_state["exports"] == before_state["exports"]
+    assert after_state["pending_ops"] == 2
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 2, 3]
+    assert client.get(f"/exports/{export['export_id']}/readings").json() == before_page
+
+    # the boundary survived the rollback; retrying without the failure applies the whole swap
+    retry = client.post("/replay", json={}).json()
+    assert retry["applied"] == 2 and retry["applied_seq"] == fail_seq
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 3, 4]
+
+
+def test_transaction_boundary_survives_restart(tmp_path):
+    from app.db import Store
+
+    db_path = str(tmp_path / "replica.db")
+    first = Store(db_path, retention_limit=2)
+    first.ingest([insert(1, "P1", 1.0), insert(2, "P1", 2.0)], as_transaction=False)
+    first.ingest(
+        [{"op": "delete", "id": 1}, insert(3, "P1", 3.0)], as_transaction=True
+    )
+    # replay only the two standalone ops, then the process "restarts"
+    assert first.replay(limit=2)["applied_seq"] == 2
+    first.close()
+
+    second = Store(db_path, retention_limit=2)
+    assert second.pending_ops() == 2
+    # the saved boundary still prevents a mid-transaction watermark
+    blocked = second.replay(limit=1)
+    assert blocked["applied"] == 0 and blocked["blocked"]["required_ops"] == 2
+    full = second.replay()
+    assert full["applied"] == 2 and full["applied_seq"] == 4 and full["blocked"] is None
+    second.close()
+
+    third = Store(db_path, retention_limit=2)
+    assert third.pending_ops() == 0
+    third.close()
+
+
+def test_legacy_standalone_ops_keep_replaying_one_by_one(client):
+    # ingests without the flag behave exactly as before under a tight limit:
+    # each op is its own one-op unit. With 3 pending and limit=2, two apply
+    # and the leftover one-op unit is reported in `blocked` (not split, not lost).
+    ingest(client, *[insert(i, "P1", float(i)) for i in range(1, 4)])
+    r = client.post("/replay", json={"limit": 2}).json()
+    assert r["applied"] == 2 and r["applied_seq"] == 2
+    assert r["blocked"] == {
+        "type": "op",
+        "txn_id": None,
+        "first_seq": 3,
+        "last_seq": 3,
+        "required_ops": 1,
+        "remaining_limit": 0,
+    }
+    # nothing pending past a full round, and no transaction boundary was written
+    r = client.post("/replay", json={"limit": 2}).json()
+    assert r["applied"] == 1 and r["blocked"] is None
+    assert client.get("/state").json()["pending_ops"] == 0
+    assert client.get("/state").json()["pending_transactions"] == []
+
+
+def test_engine_reports_blocked_standalone_unit_on_zero_budget(tmp_path):
+    # the HTTP schema forbids limit=0, but the engine still honours it:
+    # a standalone one-op unit is reported as blocked instead of applied
+    from app.db import Store
+
+    store = Store(str(tmp_path / "replica.db"), retention_limit=2)
+    store.ingest([insert(1, "P1", 1.0), insert(2, "P1", 2.0)])
+    r = store.replay(limit=0)
+    assert r["applied"] == 0
+    assert r["blocked"] == {
+        "type": "op",
+        "txn_id": None,
+        "first_seq": 1,
+        "last_seq": 1,
+        "required_ops": 1,
+        "remaining_limit": 0,
+    }
+    assert store.pending_ops() == 2
+    store.close()
 
 
 def test_validation_errors(client):

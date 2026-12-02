@@ -35,9 +35,10 @@ def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         return exc.code, json.loads(payload) if payload else {}
 
 
-def ingest(*ops: dict) -> None:
-    status, payload = call("POST", "/ingest", {"ops": list(ops)})
+def ingest(*ops: dict, as_transaction: bool = False) -> dict:
+    status, payload = call("POST", "/ingest", {"ops": list(ops), "as_transaction": as_transaction})
     assert status == 200, (status, payload)
+    return payload
 
 
 def replay(**kwargs) -> dict:
@@ -142,6 +143,68 @@ def main() -> int:
         "| pending stays:",
         after["pending_ops"],
     )
+
+    step("probe-swap transaction: swap one probe's readings for another's, atomically")
+    # the failed delete(1006) is still pending and sits before this transaction
+    swap = ingest(
+        delete(1001),
+        insert(2001, -20.1),
+        insert(2002, -20.4),
+        as_transaction=True,
+    )
+    print("ingested transaction:", swap)
+    txn_id = swap["txn_id"]
+    _, state = call("GET", "/state")
+    print("pending transactions:", state["pending_transactions"])
+
+    step("replay limit cut inside the transaction -> stop before it, report required_ops")
+    # first drain the leftover standalone delete(1006) with a one-op budget
+    one = replay(limit=1)
+    print("drain one op:", {k: one[k] for k in ("applied", "applied_seq", "blocked")})
+    blocked_round = replay(limit=2)  # the transaction needs 3 ops
+    print("blocked round:", blocked_round)
+    assert blocked_round["applied"] == 0
+    assert blocked_round["blocked"] == {
+        "type": "transaction",
+        "txn_id": txn_id,
+        "first_seq": swap["seqs"][0],
+        "last_seq": swap["seqs"][-1],
+        "required_ops": 3,
+        "remaining_limit": 2,
+    }
+    point_ids_now = [i["id"] for i in call("GET", f"/points/{POINT}/readings?limit=100")[1]["items"]]
+    print("point view while blocked (old reading 1001 still visible, 2001/2002 absent):", point_ids_now)
+    assert 1001 in point_ids_now and 2001 not in point_ids_now and 2002 not in point_ids_now
+
+    step("full-budget replay applies the whole swap; replica never shows a half swap")
+    swapped = replay()
+    print("swap applied:", {k: swapped[k] for k in ("applied", "applied_seq", "blocked")})
+    point_ids_after = [i["id"] for i in call("GET", f"/points/{POINT}/readings?limit=100")[1]["items"]]
+    print("point view after swap (1001 gone, 2001/2002 visible):", point_ids_after)
+    assert 1001 not in point_ids_after and {2001, 2002} <= set(point_ids_after)
+
+    step("failure inside a transaction rolls the whole round back (readings, exports, watermark)")
+    fail_txn = ingest(delete(2001), insert(2003, -21.0), as_transaction=True)
+    _, pre = call("GET", "/state")
+    pre_view = call("GET", f"/points/{POINT}/readings?limit=100")[1]
+    status, detail = call("POST", "/replay", {"fail_at_seq": fail_txn["seqs"][1]})
+    print("replay status:", status, "detail:", detail)
+    assert status == 409 and detail["detail"]["rolled_back"] is True
+    _, post = call("GET", "/state")
+    post_view = call("GET", f"/points/{POINT}/readings?limit=100")[1]
+    print(
+        "watermark unchanged:",
+        pre["applied_seq"] == post["applied_seq"],
+        "| pending stays:",
+        post["pending_ops"],
+        "| view unchanged:",
+        pre_view == post_view,
+    )
+    assert pre["applied_seq"] == post["applied_seq"] and pre_view == post_view
+    recovered = replay()
+    print("retry after rollback applies the full transaction:", recovered)
+    final_view = [i["id"] for i in call("GET", f"/points/{POINT}/readings?limit=100")[1]["items"]]
+    assert 2001 not in final_view and 2003 in final_view
 
     step("final report")
     _, state = call("GET", "/state")
